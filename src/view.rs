@@ -70,6 +70,7 @@ pub struct TerminalView {
     last_bell_count: u64,
     bell_flash_until: Option<Instant>,
     exit_emitted: bool,
+    eof_poll_ticks: u8,
     drag_anchor: Option<(u16, u16)>,
     mouse_down_button: Option<MouseButton>,
     hovered_link: Option<(u16, u16, u16, String)>,
@@ -174,16 +175,17 @@ impl TerminalView {
                 }
                 let blink_tick = ticks.is_multiple_of(34); // ~540ms cursor blink cadence
 
-                if woke || blink_tick {
+                if woke || blink_tick || ticks.is_multiple_of(3) {
                     let keep_going = weak
                         .update(cx, |view, cx| {
                             if blink_tick && view.config.cursor_blink && view.was_focused {
                                 view.cursor_blink_on = !view.cursor_blink_on;
                             }
-                            if woke {
+                            if woke || (!view.exit_emitted && view.core.is_reader_eof()) {
                                 view.refresh_from_core(cx);
-                            } else if view.bell_flash_until.is_some()
-                                || (view.config.cursor_blink && view.was_focused)
+                            } else if blink_tick
+                                && (view.bell_flash_until.is_some()
+                                    || (view.config.cursor_blink && view.was_focused))
                             {
                                 cx.notify();
                             }
@@ -212,6 +214,7 @@ impl TerminalView {
             last_bell_count: 0,
             bell_flash_until: None,
             exit_emitted: false,
+            eof_poll_ticks: 0,
             drag_anchor: None,
             mouse_down_button: None,
             hovered_link: None,
@@ -247,11 +250,20 @@ impl TerminalView {
             }
             cx.emit(TerminalEvent::Bell);
         }
-        if !self.exit_emitted
-            && let Some(status) = meta.exit_status
-        {
-            self.exit_emitted = true;
-            cx.emit(TerminalEvent::Exited(status));
+        if !self.exit_emitted {
+            if let Some(status) = meta.exit_status {
+                self.exit_emitted = true;
+                cx.emit(TerminalEvent::Exited(status));
+            } else if self.core.is_reader_eof() {
+                self.eof_poll_ticks = self.eof_poll_ticks.saturating_add(1);
+                if self.eof_poll_ticks >= 6 {
+                    self.exit_emitted = true;
+                    cx.emit(TerminalEvent::Exited(ExitStatus {
+                        code: None,
+                        signal: None,
+                    }));
+                }
+            }
         }
         cx.notify();
     }
@@ -574,6 +586,7 @@ impl TerminalView {
                 link,
                 has_selection,
             });
+            cx.stop_propagation();
             return;
         }
 

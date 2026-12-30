@@ -58,6 +58,7 @@ pub struct TerminalCore {
     pty: bd_pty::PtySession,
     writer: PtyWriter,
     dirty_flag: Arc<AtomicBool>,
+    reader_eof: Arc<AtomicBool>,
     reader_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -107,10 +108,12 @@ impl TerminalCore {
             ..SessionMeta::default()
         }));
         let dirty_flag = Arc::new(AtomicBool::new(true));
+        let reader_eof = Arc::new(AtomicBool::new(false));
 
         let vt_bg = Arc::clone(&vt);
         let meta_bg = Arc::clone(&meta);
         let dirty_bg = Arc::clone(&dirty_flag);
+        let eof_bg = Arc::clone(&reader_eof);
         let reply_writer = writer.clone();
         let scroll_on_output = config.scroll_on_output;
 
@@ -160,6 +163,7 @@ impl TerminalCore {
                         Err(_) => break,
                     }
                 }
+                eof_bg.store(true, Ordering::Release);
                 dirty_bg.store(true, Ordering::Release);
                 on_wakeup();
             })
@@ -171,6 +175,7 @@ impl TerminalCore {
             pty,
             writer,
             dirty_flag,
+            reader_eof,
             reader_thread: Some(reader_thread),
         })
     }
@@ -431,6 +436,11 @@ impl TerminalCore {
             m.exit_status = Some(status);
         }
         self.meta.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Return true once the PTY reader thread has hit EOF/close.
+    pub fn is_reader_eof(&self) -> bool {
+        self.reader_eof.load(Ordering::Acquire)
     }
 
     /// Return true if a foreground child process other than the root shell is running.
