@@ -1,0 +1,30 @@
+[workspace]
+members = [".", "ghostty-vt-ffi"]
+
+[package]
+name = "bd-terminal-view"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Reusable GPU-rendered GPUI terminal view backed by libghostty-vt and bd-pty"
+repository = "https://github.com/vesper-dynamics/bd-terminal-view"
+publish = false
+
+[dependencies]
+bd-pty = { path = "../bd-pty" }
+bd-theme = { path = "../bd-theme" }
+ghostty-vt-ffi = { path = "ghostty-vt-ffi" }
+gpui = "=0.3.0"
+
+[dev-dependencies]
+gpui_platform = "=0.3.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
