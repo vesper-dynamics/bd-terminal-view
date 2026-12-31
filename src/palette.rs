@@ -37,6 +37,15 @@ impl TerminalPalette {
     /// preserving readable ANSI 16 colors.
     pub fn from_theme(theme: Theme) -> Self {
         let (fg, bg, cursor, selection_bg, search_bg, search_active_bg, ansi16) = match theme {
+            Theme::Dragon => (
+                Rgb::new(0xF5, 0xE9, 0xE9),
+                Rgb::new(0x09, 0x07, 0x08),
+                Rgb::new(0xEC, 0x73, 0x7D),
+                Rgb::new(0x3E, 0x13, 0x1B),
+                Rgb::new(0x52, 0x23, 0x2B),
+                Rgb::new(0xEC, 0x73, 0x7D),
+                DRAGON_ANSI16,
+            ),
             Theme::Vesper => (
                 Rgb::new(0xE8, 0xE6, 0xF0),
                 Rgb::new(0x13, 0x13, 0x1A),
@@ -126,6 +135,27 @@ const VESPER_ANSI16: [Rgb; 16] = [
     Rgb::new(0xF5, 0xF4, 0xFA), // 15 bright white
 ];
 
+// Keep standard ANSI hues distinguishable; only the neutral/red identity
+// follows the wallpaper rather than making syntax monochromatic.
+const DRAGON_ANSI16: [Rgb; 16] = [
+    Rgb::new(0x09, 0x07, 0x08),
+    Rgb::new(0xEC, 0x73, 0x7D),
+    Rgb::new(0x8B, 0xD9, 0xAE),
+    Rgb::new(0xEA, 0xB8, 0x73),
+    Rgb::new(0x8B, 0xB5, 0xF1),
+    Rgb::new(0xC6, 0x8E, 0xE6),
+    Rgb::new(0x6C, 0xC4, 0xCC),
+    Rgb::new(0xD8, 0xCA, 0xCB),
+    Rgb::new(0x9A, 0x84, 0x87),
+    Rgb::new(0xFF, 0x9F, 0x9F),
+    Rgb::new(0xB2, 0xEE, 0xC6),
+    Rgb::new(0xF2, 0xD4, 0x94),
+    Rgb::new(0xB1, 0xCC, 0xF8),
+    Rgb::new(0xDA, 0xA8, 0xF5),
+    Rgb::new(0x8A, 0xDB, 0xE3),
+    Rgb::new(0xF5, 0xE9, 0xE9),
+];
+
 const EMBER_ANSI16: [Rgb; 16] = [
     Rgb::new(0x26, 0x21, 0x1E),
     Rgb::new(0xE6, 0x68, 0x5A),
@@ -163,3 +193,18 @@ const LIGHT_ANSI16: [Rgb; 16] = [
     Rgb::new(0x28, 0x94, 0xA0),
     Rgb::new(0xFF, 0xFF, 0xFF),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragon_matches_the_default_desktop_identity_without_collapsing_ansi_hues() {
+        let p = TerminalPalette::from_theme(Theme::Dragon);
+        assert_eq!(p.background, Rgb::new(0x09, 0x07, 0x08));
+        assert_eq!(p.cursor, Rgb::new(0xEC, 0x73, 0x7D));
+        assert_eq!(p.selection_bg, Rgb::new(0x3E, 0x13, 0x1B));
+        assert_ne!(p.ansi256[1], p.ansi256[2]);
+        assert_ne!(p.background, TerminalPalette::default().background);
+    }
+}
