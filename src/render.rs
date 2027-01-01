@@ -11,12 +11,12 @@
 
 use std::hash::{Hash, Hasher};
 
-use ghostty_vt_ffi::{CursorShape, RenderSnapshot, Rgb, ScrollbarInfo, ViewportHighlight};
-use gpui::{
-    App, Bounds, Corners, Edges, Font, FontStyle, FontWeight, Hsla, Pixels, Point, Rgba,
-    ShapedLine, SharedString, Size, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window,
-    fill, outline, point, px, size,
+use bd_gui::ui::{
+    App, BorderStyle, Bounds, Corners, Edges, Font, FontStyle, FontWeight, Hsla, PaintQuad, Pixels,
+    Point, Rgba, ShapedLine, SharedString, Size, StrikethroughStyle, TextAlign, TextRun,
+    UnderlineStyle, Window, fill, outline, point, px, size,
 };
+use ghostty_vt_ffi::{CursorShape, RenderSnapshot, Rgb, ScrollbarInfo, ViewportHighlight};
 
 use crate::palette::TerminalPalette;
 
@@ -340,7 +340,7 @@ pub fn paint_terminal(
             }
             CursorShape::BlockHollow => {
                 let b = Bounds::new(point(px(cx_px), px(cy_px)), size(px(cw), px(ch)));
-                window.paint_quad(outline(b, cursor_color, gpui::BorderStyle::Solid));
+                window.paint_quad(outline(b, cursor_color, BorderStyle::Solid));
             }
             CursorShape::Bar => {
                 window.paint_quad(fill(
@@ -372,7 +372,7 @@ pub fn paint_terminal(
         let thumb_y = origin_y + 6.0 + ratio * (usable_h - thumb_h);
         let thumb_x = origin_x + track_w - 6.0;
         let thumb_alpha = if sb.offset < max_offset { 0.55 } else { 0.16 };
-        window.paint_quad(gpui::PaintQuad {
+        window.paint_quad(PaintQuad {
             bounds: Bounds::new(
                 point(px(thumb_x), px(thumb_y)),
                 Size::new(px(4.0), px(thumb_h)),
@@ -381,13 +381,13 @@ pub fn paint_terminal(
             background: rgb_to_hsla(params.palette.foreground, thumb_alpha).into(),
             border_widths: Edges::default(),
             border_color: Hsla::transparent_black(),
-            border_style: gpui::BorderStyle::Solid,
+            border_style: BorderStyle::Solid,
         });
     }
 
     // 9. Subtle visual bell flash border.
     if params.bell_flash_alpha > 0.01 {
         let bell_color = rgb_to_hsla(params.palette.cursor, params.bell_flash_alpha * 0.65);
-        window.paint_quad(outline(bounds, bell_color, gpui::BorderStyle::Solid));
+        window.paint_quad(outline(bounds, bell_color, BorderStyle::Solid));
     }
 }

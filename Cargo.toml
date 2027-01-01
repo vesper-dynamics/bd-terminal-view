@@ -11,13 +11,10 @@ repository = "https://github.com/vesper-dynamics/bd-terminal-view"
 publish = false
 
 [dependencies]
+bd-gui = { path = "../bd-gui" }
 bd-pty = { path = "../bd-pty" }
 bd-theme = { path = "../bd-theme" }
 ghostty-vt-ffi = { path = "ghostty-vt-ffi" }
-gpui = "=0.3.0"
-
-[dev-dependencies]
-gpui_platform = "=0.3.0"
 
 [lints.rust]
 unsafe_code = "forbid"

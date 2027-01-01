@@ -7,16 +7,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bd_gui::{
+    prelude::*,
+    ui::{
+        App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter,
+        FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Task,
+        Window, canvas, div, px,
+    },
+};
 use bd_pty::ExitStatus;
 use ghostty_vt_ffi::{
     KeyCode, KeyInput, Modifiers, MouseActionKind, MouseButtonKind, MouseGeometry, MouseInput,
     RenderSnapshot, SearchState, ViewportScroll,
-};
-use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    Styled, Window, canvas, div, px,
 };
 
 use crate::config::{BellMode, TerminalConfig};
@@ -76,7 +79,7 @@ pub struct TerminalView {
     hovered_link: Option<(u16, u16, u16, String)>,
     search_query: String,
     search_state: SearchState,
-    _blink_task: Option<gpui::Task<()>>,
+    _blink_task: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -88,12 +91,12 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    /// Spawn a new interactive terminal view as a GPUI [`gpui::Entity`],
+    /// Spawn a new interactive terminal view as a [`Entity`],
     /// returning [`SessionError`] without panicking if PTY or VT initialization fails.
     pub fn spawn_entity(
         config: TerminalConfig,
         cx: &mut App,
-    ) -> Result<gpui::Entity<Self>, SessionError> {
+    ) -> Result<Entity<Self>, SessionError> {
         let initial_cols = 80u16;
         let initial_rows = 24u16;
         let metrics = CellMetrics::default();

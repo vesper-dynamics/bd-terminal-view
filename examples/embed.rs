@@ -1,11 +1,14 @@
 //! Minimal standalone example demonstrating how another GPUI application
 //! (such as Synweft) can embed `bd-terminal-view` without importing `bd-ember`.
 
-use bd_terminal_view::{TerminalConfig, TerminalView};
-use gpui::{
-    App, AppContext, Application, Bounds, Context, Entity, Focusable, IntoElement, ParentElement,
-    Render, Styled, Window, WindowBounds, WindowOptions, div, px, size,
+use bd_gui::{
+    prelude::*,
+    ui::{
+        App, AppContext, Bounds, Context, Entity, Focusable, IntoElement, Render, Window,
+        WindowBounds, WindowOptions, div, px, size,
+    },
 };
+use bd_terminal_view::{TerminalConfig, TerminalView};
 
 struct EmbeddedHost {
     terminal: Entity<TerminalView>,
@@ -18,7 +21,7 @@ impl Render for EmbeddedHost {
 }
 
 fn main() {
-    Application::with_platform(gpui_platform::current_platform(false)).run(|cx: &mut App| {
+    bd_gui::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.0), px(560.0)), cx);
         let opened = cx.open_window(
             WindowOptions {
