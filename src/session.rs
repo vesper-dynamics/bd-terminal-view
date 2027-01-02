@@ -4,27 +4,28 @@
 //! `VtTerminal` under a short mutex lock and signals the UI layer via a
 //! coalesced wakeup channel so high-throughput output never blocks GPUI.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use bd_pty::{ExitStatus, PtySize, PtyWriter, SessionConfig};
+use bd_pty::{ExitStatus, PtyConfig, PtySize, PtyWriter};
 use ghostty_vt_ffi::{
-    DirtyKind, KeyInput, MouseGeometry, MouseInput, RenderSnapshot, ScrollbarInfo, SearchState,
+    KeyInput, MouseGeometry, MouseInput, RenderSnapshot, ScrollbarInfo, SearchState,
     ViewportScroll, VtError, VtTerminal,
 };
 
 use crate::config::TerminalConfig;
 use crate::palette::TerminalPalette;
 
-/// Shared mutable metadata updated by the PTY reader thread.
+/// What the running program has reported so far.
 #[derive(Clone, Debug, Default)]
-pub struct SessionMeta {
+pub struct SessionState {
     /// Latest window title reported via OSC 0/2.
     pub title: Option<String>,
     /// Latest working directory reported via OSC 7.
-    pub cwd: Option<PathBuf>,
+    pub working_directory: Option<PathBuf>,
     /// Monotonic bell counter incremented on BEL.
     pub bell_count: u64,
     /// Exit status once the child process terminates.
@@ -34,8 +35,10 @@ pub struct SessionMeta {
 /// Errors produced when starting a terminal session.
 #[derive(Debug)]
 pub enum SessionError {
-    /// PTY spawn failed.
-    Pty(std::io::Error),
+    /// The shell or its PTY could not be started.
+    Pty(bd_pty::Error),
+    /// The thread that reads terminal output could not be started.
+    Reader(std::io::Error),
     /// `libghostty-vt` initialization failed.
     Vt(VtError),
 }
@@ -44,39 +47,71 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pty(e) => write!(f, "PTY error: {e}"),
+            Self::Reader(e) => write!(f, "could not start the terminal reader: {e}"),
             Self::Vt(e) => write!(f, "VT error: {e}"),
         }
     }
 }
 
-impl std::error::Error for SessionError {}
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pty(e) => Some(e),
+            Self::Reader(e) => Some(e),
+            Self::Vt(e) => Some(e),
+        }
+    }
+}
 
-/// Live PTY + `libghostty-vt` session.
-pub struct TerminalCore {
+/// Grid size in cells, with the pixel size of one cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSize {
+    /// Character columns.
+    pub cols: u16,
+    /// Character rows.
+    pub rows: u16,
+    /// Width of one cell in pixels.
+    pub cell_width: u32,
+    /// Height of one cell in pixels.
+    pub cell_height: u32,
+}
+
+impl TerminalSize {
+    fn pty(self) -> PtySize {
+        let pixels = |cells: u16, cell: u32| {
+            u16::try_from(u32::from(cells).saturating_mul(cell)).unwrap_or(u16::MAX)
+        };
+        PtySize {
+            cols: self.cols,
+            rows: self.rows,
+            pixel_width: pixels(self.cols, self.cell_width),
+            pixel_height: pixels(self.rows, self.cell_height),
+        }
+    }
+}
+
+/// Live PTY + `libghostty-vt` session. Dropping it ends the child process group.
+pub struct TerminalSession {
     vt: Arc<Mutex<VtTerminal>>,
-    meta: Arc<Mutex<SessionMeta>>,
+    state: Arc<Mutex<SessionState>>,
     pty: bd_pty::PtySession,
     writer: PtyWriter,
     dirty_flag: Arc<AtomicBool>,
     reader_eof: Arc<AtomicBool>,
-    reader_thread: Option<thread::JoinHandle<()>>,
 }
 
-impl TerminalCore {
+impl TerminalSession {
     /// Spawn a new interactive session and start draining PTY output in the background.
     ///
     /// `on_wakeup` is called at most once per coalesced batch of PTY output or
     /// child exit so the UI thread can schedule a redraw without flooding.
     pub fn spawn(
         config: &TerminalConfig,
-        cols: u16,
-        rows: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
+        size: TerminalSize,
         on_wakeup: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, SessionError> {
-        let mut vt =
-            VtTerminal::new(cols, rows, config.scrollback_lines).map_err(SessionError::Vt)?;
+        let mut vt = VtTerminal::new(size.cols, size.rows, config.scrollback_lines)
+            .map_err(SessionError::Vt)?;
         vt.set_palette(
             config.palette.foreground,
             config.palette.background,
@@ -84,40 +119,36 @@ impl TerminalCore {
             &config.palette.ansi256,
         );
         vt.set_default_cursor(config.cursor_shape, config.cursor_blink);
-        let _ = vt.resize(cols, rows, cell_width_px, cell_height_px);
+        let _ = vt.resize(size.cols, size.rows, size.cell_width, size.cell_height);
 
-        let pty_cfg = SessionConfig {
+        let pty_cfg = PtyConfig {
             shell: config.shell.clone(),
-            cwd: config.working_directory.clone(),
+            working_directory: config.working_directory.clone(),
             env: Vec::new(),
             term: config.term.clone(),
-            size: PtySize {
-                cols,
-                rows,
-                pixel_width: (u32::from(cols) * cell_width_px).min(u32::from(u16::MAX)) as u16,
-                pixel_height: (u32::from(rows) * cell_height_px).min(u32::from(u16::MAX)) as u16,
-            },
+            size: size.pty(),
         };
 
         let (pty, mut reader) = bd_pty::PtySession::spawn(pty_cfg).map_err(SessionError::Pty)?;
         let writer = pty.writer();
 
         let vt = Arc::new(Mutex::new(vt));
-        let meta = Arc::new(Mutex::new(SessionMeta {
-            cwd: config.working_directory.clone(),
-            ..SessionMeta::default()
+        let state = Arc::new(Mutex::new(SessionState {
+            working_directory: config.working_directory.clone(),
+            ..SessionState::default()
         }));
         let dirty_flag = Arc::new(AtomicBool::new(true));
         let reader_eof = Arc::new(AtomicBool::new(false));
 
         let vt_bg = Arc::clone(&vt);
-        let meta_bg = Arc::clone(&meta);
+        let state_bg = Arc::clone(&state);
         let dirty_bg = Arc::clone(&dirty_flag);
         let eof_bg = Arc::clone(&reader_eof);
         let reply_writer = writer.clone();
         let scroll_on_output = config.scroll_on_output;
 
-        let reader_thread = thread::Builder::new()
+        // Detached: its read ends when the child side of the PTY closes.
+        thread::Builder::new()
             .name("bd-pty-reader".to_string())
             .spawn(move || {
                 let mut buf = [0u8; 32 * 1024];
@@ -143,13 +174,13 @@ impl TerminalCore {
                             if (effects.title.is_some()
                                 || effects.pwd.is_some()
                                 || effects.bells > 0)
-                                && let Ok(mut m) = meta_bg.lock()
+                                && let Ok(mut m) = state_bg.lock()
                             {
                                 if let Some(t) = effects.title {
                                     m.title = Some(t);
                                 }
                                 if let Some(p) = effects.pwd {
-                                    m.cwd = Some(PathBuf::from(p));
+                                    m.working_directory = Some(PathBuf::from(p));
                                 }
                                 m.bell_count =
                                     m.bell_count.saturating_add(u64::from(effects.bells));
@@ -167,16 +198,15 @@ impl TerminalCore {
                 dirty_bg.store(true, Ordering::Release);
                 on_wakeup();
             })
-            .map_err(SessionError::Pty)?;
+            .map_err(SessionError::Reader)?;
 
         Ok(Self {
             vt,
-            meta,
+            state,
             pty,
             writer,
             dirty_flag,
             reader_eof,
-            reader_thread: Some(reader_thread),
         })
     }
 
@@ -188,7 +218,7 @@ impl TerminalCore {
     }
 
     /// Encode and send a keyboard event to the PTY.
-    pub fn send_key(&self, input: KeyInput<'_>, scroll_on_input: bool) -> bool {
+    pub(crate) fn send_key(&self, input: KeyInput<'_>, scroll_on_input: bool) -> bool {
         let bytes = {
             let Ok(mut vt) = self.vt.lock() else {
                 return false;
@@ -207,7 +237,7 @@ impl TerminalCore {
     }
 
     /// Encode and send a mouse event if mouse tracking is active.
-    pub fn send_mouse(&self, input: MouseInput, geom: MouseGeometry) -> bool {
+    pub(crate) fn send_mouse(&self, input: MouseInput, geom: MouseGeometry) -> bool {
         let bytes = {
             let Ok(mut vt) = self.vt.lock() else {
                 return false;
@@ -250,20 +280,16 @@ impl TerminalCore {
     }
 
     /// Resize both the VT grid and the PTY window size (`TIOCSWINSZ` + `SIGWINCH`).
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
+    pub fn resize(&mut self, size: TerminalSize) {
+        let size = TerminalSize {
+            cols: size.cols.max(2),
+            rows: size.rows.max(1),
+            ..size
+        };
         if let Ok(mut vt) = self.vt.lock() {
-            let _ = vt.resize(cols, rows, cell_width_px, cell_height_px);
+            let _ = vt.resize(size.cols, size.rows, size.cell_width, size.cell_height);
         }
-        let xpixel = (u32::from(cols) * cell_width_px).min(u32::from(u16::MAX)) as u16;
-        let ypixel = (u32::from(rows) * cell_height_px).min(u32::from(u16::MAX)) as u16;
-        let _ = self.pty.resize(PtySize {
-            cols,
-            rows,
-            pixel_width: xpixel,
-            pixel_height: ypixel,
-        });
+        let _ = self.pty.resize(size.pty());
         self.dirty_flag.store(true, Ordering::Release);
     }
 
@@ -296,7 +322,7 @@ impl TerminalCore {
     }
 
     /// Scroll the viewport.
-    pub fn scroll_viewport(&self, scroll: ViewportScroll) {
+    pub(crate) fn scroll_viewport(&self, scroll: ViewportScroll) {
         if let Ok(mut vt) = self.vt.lock() {
             vt.scroll_viewport(scroll);
         }
@@ -311,7 +337,7 @@ impl TerminalCore {
         self.dirty_flag.store(true, Ordering::Release);
     }
 
-    /// Selection helpers.
+    /// Select viewport cells from `(sc, sr)` to `(ec, er)`.
     pub fn select_cells(&self, sc: u16, sr: u16, ec: u16, er: u16) {
         if let Ok(mut vt) = self.vt.lock() {
             vt.select_cells(sc, sr, ec, er);
@@ -362,7 +388,7 @@ impl TerminalCore {
             .and_then(|mut vt| vt.hyperlink_at(col, row))
     }
 
-    /// Search helpers.
+    /// Set the scrollback search query. An empty query clears the search.
     pub fn set_search_query(&self, query: &str) -> SearchState {
         self.vt
             .lock()
@@ -411,7 +437,7 @@ impl TerminalCore {
     }
 
     /// Return current scrollbar state.
-    pub fn scrollbar(&self) -> ScrollbarInfo {
+    pub(crate) fn scrollbar(&self) -> ScrollbarInfo {
         self.vt
             .lock()
             .map(|mut vt| vt.scrollbar())
@@ -419,23 +445,22 @@ impl TerminalCore {
     }
 
     /// Synchronize the retained [`RenderSnapshot`] from `libghostty-vt`.
-    pub fn sync_snapshot(&self, snapshot: &mut RenderSnapshot) -> DirtyKind {
+    pub fn sync_snapshot(&self, snapshot: &mut RenderSnapshot) {
         self.dirty_flag.store(false, Ordering::Release);
         let Ok(mut vt) = self.vt.lock() else {
-            return DirtyKind::None;
+            return;
         };
-        vt.update_render_snapshot(snapshot)
-            .unwrap_or(DirtyKind::None)
+        let _ = vt.update_render_snapshot(snapshot);
     }
 
-    /// Poll child exit status and return latest [`SessionMeta`].
-    pub fn poll_meta(&mut self) -> SessionMeta {
+    /// Poll child exit status and return latest [`SessionState`].
+    pub fn poll_state(&mut self) -> SessionState {
         if let Ok(Some(status)) = self.pty.try_wait()
-            && let Ok(mut m) = self.meta.lock()
+            && let Ok(mut m) = self.state.lock()
         {
             m.exit_status = Some(status);
         }
-        self.meta.lock().map(|m| m.clone()).unwrap_or_default()
+        self.state.lock().map(|m| m.clone()).unwrap_or_default()
     }
 
     /// Return true once the PTY reader thread has hit EOF/close.
@@ -451,13 +476,5 @@ impl TerminalCore {
     /// Explicitly terminate the session's process group.
     pub fn terminate(&mut self) {
         self.pty.terminate();
-    }
-}
-
-impl Drop for TerminalCore {
-    fn drop(&mut self) {
-        self.pty.terminate();
-        // Detach reader thread cleanly; closing the PTY master unblocks any pending read.
-        let _ = self.reader_thread.take();
     }
 }

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use bd_terminal_view::{RenderSnapshot, VtTerminal};
+use ghostty_vt_ffi::{RenderSnapshot, VtTerminal};
 
 fn main() {
     let Ok(mut vt) = VtTerminal::new(120, 40, 10_000) else {

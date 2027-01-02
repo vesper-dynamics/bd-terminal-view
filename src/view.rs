@@ -3,7 +3,7 @@
 //! Applications (such as `bd-ember` or Synweft) can instantiate `TerminalView`
 //! directly in any GPUI layout without importing `bd-ember`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::links::{detect_link_at_col, is_safe_external_uri};
 use crate::render::{
     CellMetrics, PaintParams, RowShapeCache, measure_cell_metrics, paint_terminal,
 };
-use crate::session::{SessionError, TerminalCore};
+use crate::session::{SessionError, TerminalSession, TerminalSize};
 
 /// Events emitted by [`TerminalView`] to its embedding application.
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ pub enum TerminalEvent {
     /// Terminal title changed via OSC 0/2.
     TitleChanged(String),
     /// Working directory changed via OSC 7.
-    CwdChanged(PathBuf),
+    WorkingDirectoryChanged(PathBuf),
     /// Bell rang (BEL character).
     Bell,
     /// Child process exited.
@@ -59,7 +59,7 @@ pub enum TerminalEvent {
 /// Embeddable GPU-rendered GPUI terminal widget backed by `libghostty-vt` and `bd-pty`.
 pub struct TerminalView {
     config: TerminalConfig,
-    core: TerminalCore,
+    session: TerminalSession,
     snapshot: RenderSnapshot,
     shape_cache: RowShapeCache,
     metrics: CellMetrics,
@@ -69,7 +69,7 @@ pub struct TerminalView {
     was_focused: bool,
     cursor_blink_on: bool,
     last_title: Option<String>,
-    last_cwd: Option<PathBuf>,
+    last_directory: Option<PathBuf>,
     last_bell_count: u64,
     bell_flash_until: Option<Instant>,
     exit_emitted: bool,
@@ -91,75 +91,29 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    /// Spawn a new interactive terminal view as a [`Entity`],
-    /// returning [`SessionError`] without panicking if PTY or VT initialization fails.
-    pub fn spawn_entity(
-        config: TerminalConfig,
-        cx: &mut App,
-    ) -> Result<Entity<Self>, SessionError> {
-        let initial_cols = 80u16;
-        let initial_rows = 24u16;
+    /// Start a session and open a view of it. Fails if the shell, its PTY or
+    /// the terminal engine cannot start.
+    pub fn spawn(config: TerminalConfig, cx: &mut App) -> Result<Entity<Self>, SessionError> {
         let metrics = CellMetrics::default();
+        let size = metrics.terminal_size(80, 24);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let wakeup = Arc::new(move || {
             let _ = tx.send(());
         });
-        let core = TerminalCore::spawn(
-            &config,
-            initial_cols,
-            initial_rows,
-            metrics.cell_width.round() as u32,
-            metrics.cell_height.round() as u32,
-            wakeup,
-        )?;
-        Ok(
-            cx.new(|cx| {
-                Self::from_parts(config, core, rx, initial_cols, initial_rows, metrics, cx)
-            }),
-        )
-    }
-
-    /// Spawn a new interactive terminal view with the given configuration.
-    pub fn new(config: TerminalConfig, cx: &mut Context<Self>) -> Result<Self, SessionError> {
-        let initial_cols = 80u16;
-        let initial_rows = 24u16;
-        let metrics = CellMetrics::default();
-
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let wakeup = Arc::new(move || {
-            let _ = tx.send(());
-        });
-
-        let core = TerminalCore::spawn(
-            &config,
-            initial_cols,
-            initial_rows,
-            metrics.cell_width.round() as u32,
-            metrics.cell_height.round() as u32,
-            wakeup,
-        )?;
-        Ok(Self::from_parts(
-            config,
-            core,
-            rx,
-            initial_cols,
-            initial_rows,
-            metrics,
-            cx,
-        ))
+        let session = TerminalSession::spawn(&config, size, wakeup)?;
+        Ok(cx.new(|cx| Self::from_parts(config, session, rx, size, metrics, cx)))
     }
 
     fn from_parts(
         config: TerminalConfig,
-        core: TerminalCore,
+        session: TerminalSession,
         rx: std::sync::mpsc::Receiver<()>,
-        initial_cols: u16,
-        initial_rows: u16,
+        size: TerminalSize,
         metrics: CellMetrics,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut snapshot = RenderSnapshot::default();
-        core.sync_snapshot(&mut snapshot);
+        session.sync_snapshot(&mut snapshot);
 
         let focus_handle = cx.focus_handle();
 
@@ -184,8 +138,8 @@ impl TerminalView {
                             if blink_tick && view.config.cursor_blink && view.was_focused {
                                 view.cursor_blink_on = !view.cursor_blink_on;
                             }
-                            if woke || (!view.exit_emitted && view.core.is_reader_eof()) {
-                                view.refresh_from_core(cx);
+                            if woke || (!view.exit_emitted && view.session.is_reader_eof()) {
+                                view.refresh_from_session(cx);
                             } else if blink_tick
                                 && (view.bell_flash_until.is_some()
                                     || (view.config.cursor_blink && view.was_focused))
@@ -202,14 +156,14 @@ impl TerminalView {
         });
 
         Self {
-            last_cwd: config.working_directory.clone(),
+            last_directory: config.working_directory.clone(),
             config,
-            core,
+            session,
             snapshot,
             shape_cache: RowShapeCache::default(),
             metrics,
             last_bounds: Bounds::default(),
-            last_grid: (initial_cols, initial_rows),
+            last_grid: (size.cols, size.rows),
             focus_handle,
             was_focused: false,
             cursor_blink_on: true,
@@ -227,37 +181,37 @@ impl TerminalView {
         }
     }
 
-    fn refresh_from_core(&mut self, cx: &mut Context<Self>) {
-        self.core.sync_snapshot(&mut self.snapshot);
+    fn refresh_from_session(&mut self, cx: &mut Context<Self>) {
+        self.session.sync_snapshot(&mut self.snapshot);
         if !self.search_query.is_empty() {
-            self.search_state = self.core.search_state();
+            self.search_state = self.session.search_state();
         }
 
-        let meta = self.core.poll_meta();
-        if meta.title != self.last_title
-            && let Some(t) = meta.title.clone()
+        let state = self.session.poll_state();
+        if state.title != self.last_title
+            && let Some(t) = state.title.clone()
         {
             self.last_title = Some(t.clone());
             cx.emit(TerminalEvent::TitleChanged(t));
         }
-        if meta.cwd != self.last_cwd
-            && let Some(cwd) = meta.cwd.clone()
+        if state.working_directory != self.last_directory
+            && let Some(directory) = state.working_directory.clone()
         {
-            self.last_cwd = Some(cwd.clone());
-            cx.emit(TerminalEvent::CwdChanged(cwd));
+            self.last_directory = Some(directory.clone());
+            cx.emit(TerminalEvent::WorkingDirectoryChanged(directory));
         }
-        if meta.bell_count > self.last_bell_count {
-            self.last_bell_count = meta.bell_count;
+        if state.bell_count > self.last_bell_count {
+            self.last_bell_count = state.bell_count;
             if self.config.bell == BellMode::Visual {
                 self.bell_flash_until = Some(Instant::now() + Duration::from_millis(220));
             }
             cx.emit(TerminalEvent::Bell);
         }
         if !self.exit_emitted {
-            if let Some(status) = meta.exit_status {
+            if let Some(status) = state.exit_status {
                 self.exit_emitted = true;
                 cx.emit(TerminalEvent::Exited(status));
-            } else if self.core.is_reader_eof() {
+            } else if self.session.is_reader_eof() {
                 self.eof_poll_ticks = self.eof_poll_ticks.saturating_add(1);
                 if self.eof_poll_ticks >= 6 {
                     self.exit_emitted = true;
@@ -277,13 +231,13 @@ impl TerminalView {
     }
 
     /// Current working directory reported via OSC 7 or initial spawn directory.
-    pub fn cwd(&self) -> Option<&PathBuf> {
-        self.last_cwd.as_ref()
+    pub fn working_directory(&self) -> Option<&Path> {
+        self.last_directory.as_deref()
     }
 
     /// Return true if a foreground child process other than the root shell is running.
     pub fn has_foreground_process(&mut self) -> bool {
-        self.core.has_foreground_process()
+        self.session.has_foreground_process()
     }
 
     /// Return true if the child process has exited.
@@ -292,13 +246,13 @@ impl TerminalView {
     }
 
     /// Write raw bytes directly to the underlying PTY.
-    pub fn send_bytes(&self, bytes: &[u8]) {
-        self.core.write_bytes(bytes);
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        self.session.write_bytes(bytes);
     }
 
     /// Copy the current selection to the host clipboard (explicit user action).
     pub fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        if let Some(text) = self.core.selected_text()
+        if let Some(text) = self.session.selected_text()
             && !text.is_empty()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -312,46 +266,46 @@ impl TerminalView {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.core.paste_text(&text, self.config.scroll_on_input);
-            self.core.sync_snapshot(&mut self.snapshot);
+            self.session.paste_text(&text, self.config.scroll_on_input);
+            self.session.sync_snapshot(&mut self.snapshot);
             cx.notify();
         }
     }
 
     /// Select all content in the terminal.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        if self.core.select_all() {
-            self.core.sync_snapshot(&mut self.snapshot);
+        if self.session.select_all() {
+            self.session.sync_snapshot(&mut self.snapshot);
             cx.notify();
         }
     }
 
     /// Clear active selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        self.core.clear_selection();
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.session.clear_selection();
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.notify();
     }
 
     /// Reset the terminal screen and modes (RIS).
-    pub fn reset_terminal(&mut self, cx: &mut Context<Self>) {
-        self.core.reset();
-        self.core.sync_snapshot(&mut self.snapshot);
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.session.reset();
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.notify();
     }
 
     /// Scroll the viewport to the live bottom.
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.core.scroll_viewport(ViewportScroll::Bottom);
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.session.scroll_viewport(ViewportScroll::Bottom);
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.notify();
     }
 
     /// Update the scrollback search query.
     pub fn set_search_query(&mut self, query: &str, cx: &mut Context<Self>) -> SearchState {
         self.search_query = query.to_string();
-        self.search_state = self.core.set_search_query(query);
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.search_state = self.session.set_search_query(query);
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.emit(TerminalEvent::SearchUpdated(self.search_state.clone()));
         cx.notify();
         self.search_state.clone()
@@ -359,8 +313,8 @@ impl TerminalView {
 
     /// Jump to the next (older) search match.
     pub fn search_next(&mut self, cx: &mut Context<Self>) -> SearchState {
-        self.search_state = self.core.search_next();
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.search_state = self.session.search_next();
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.emit(TerminalEvent::SearchUpdated(self.search_state.clone()));
         cx.notify();
         self.search_state.clone()
@@ -368,8 +322,8 @@ impl TerminalView {
 
     /// Jump to the previous (newer) search match.
     pub fn search_prev(&mut self, cx: &mut Context<Self>) -> SearchState {
-        self.search_state = self.core.search_prev();
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.search_state = self.session.search_prev();
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.emit(TerminalEvent::SearchUpdated(self.search_state.clone()));
         cx.notify();
         self.search_state.clone()
@@ -378,14 +332,16 @@ impl TerminalView {
     /// Clear search highlights.
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.search_query.clear();
-        self.search_state = self.core.set_search_query("");
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.search_state = self.session.set_search_query("");
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.emit(TerminalEvent::SearchUpdated(self.search_state.clone()));
         cx.notify();
     }
 
-    /// Apply updated appearance/behavior settings at runtime.
-    pub fn apply_settings(&mut self, cfg: &TerminalConfig, cx: &mut Context<Self>) {
+    /// Apply changed appearance, bell and scrollback settings to a running view.
+    /// The shell, `TERM`, starting directory, line height, padding and scroll
+    /// behavior are fixed when the view is spawned.
+    pub fn apply_config(&mut self, cfg: &TerminalConfig, cx: &mut Context<Self>) {
         self.config.font_family = cfg.font_family.clone();
         self.config.font_size = cfg.font_size.clamp(8.0, 40.0);
         self.config.cursor_shape = cfg.cursor_shape;
@@ -394,12 +350,12 @@ impl TerminalView {
         self.config.bell = cfg.bell;
         self.config.scrollback_lines = cfg.scrollback_lines;
         self.config.palette = cfg.palette.clone();
-        self.core.apply_palette(&self.config.palette);
-        self.core
+        self.session.apply_palette(&self.config.palette);
+        self.session
             .set_default_cursor(cfg.cursor_shape, cfg.cursor_blink);
-        self.core.set_scrollback_limit(cfg.scrollback_lines);
+        self.session.set_scrollback_limit(cfg.scrollback_lines);
         self.shape_cache.clear();
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.notify();
     }
 
@@ -419,7 +375,7 @@ impl TerminalView {
 
     /// Terminate the session explicitly.
     pub fn terminate(&mut self) {
-        self.core.terminate();
+        self.session.terminate();
     }
 
     fn point_to_cell(&self, pos: Point<Pixels>) -> (u16, u16) {
@@ -450,7 +406,7 @@ impl TerminalView {
     }
 
     fn link_at_cell(&self, col: u16, row: u16) -> Option<(u16, u16, u16, String)> {
-        if let Some(uri) = self.core.hyperlink_at(col, row)
+        if let Some(uri) = self.session.hyperlink_at(col, row)
             && is_safe_external_uri(&uri)
         {
             return Some((row, col, col.saturating_add(1), uri));
@@ -509,8 +465,8 @@ impl TerminalView {
                 _ => None,
             };
             if let Some(s) = scroll {
-                self.core.scroll_viewport(s);
-                self.core.sync_snapshot(&mut self.snapshot);
+                self.session.scroll_viewport(s);
+                self.session.sync_snapshot(&mut self.snapshot);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -535,7 +491,7 @@ impl TerminalView {
             .next()
             .filter(|_| ks.key.chars().count() == 1);
 
-        let sent = self.core.send_key(
+        let sent = self.session.send_key(
             KeyInput {
                 key,
                 mods,
@@ -547,8 +503,8 @@ impl TerminalView {
         );
         if sent {
             self.cursor_blink_on = true;
-            self.core.clear_selection();
-            self.core.sync_snapshot(&mut self.snapshot);
+            self.session.clear_selection();
+            self.session.sync_snapshot(&mut self.snapshot);
             cx.notify();
             cx.stop_propagation();
         }
@@ -580,10 +536,10 @@ impl TerminalView {
 
         // Right-click opens context menu unless the app captured mouse tracking without Shift.
         if event.button == MouseButton::Right
-            && (event.modifiers.shift || !self.core.mouse_tracking_enabled())
+            && (event.modifiers.shift || !self.session.mouse_tracking_enabled())
         {
             let link = self.link_at_cell(col, row).map(|(_, _, _, u)| u);
-            let has_selection = self.core.selected_text().is_some_and(|t| !t.is_empty());
+            let has_selection = self.session.selected_text().is_some_and(|t| !t.is_empty());
             cx.emit(TerminalEvent::ContextMenuRequested {
                 position: event.position,
                 link,
@@ -594,7 +550,7 @@ impl TerminalView {
         }
 
         // Forward to terminal mouse reporting when enabled (Shift bypasses for local selection).
-        if !event.modifiers.shift && self.core.mouse_tracking_enabled() {
+        if !event.modifiers.shift && self.session.mouse_tracking_enabled() {
             let btn = match event.button {
                 MouseButton::Left => Some(MouseButtonKind::Left),
                 MouseButton::Middle => Some(MouseButtonKind::Middle),
@@ -607,7 +563,7 @@ impl TerminalView {
                 let oy: f32 = self.last_bounds.origin.y.into();
                 let px_x: f32 = event.position.x.into();
                 let px_y: f32 = event.position.y.into();
-                self.core.send_mouse(
+                self.session.send_mouse(
                     MouseInput {
                         action: MouseActionKind::Press,
                         button: btn,
@@ -627,18 +583,18 @@ impl TerminalView {
             match event.click_count {
                 2 => {
                     self.drag_anchor = None;
-                    self.core.select_word_at(col, row);
+                    self.session.select_word_at(col, row);
                 }
                 3.. => {
                     self.drag_anchor = None;
-                    self.core.select_line_at(col, row);
+                    self.session.select_line_at(col, row);
                 }
                 _ => {
                     self.drag_anchor = Some((col, row));
-                    self.core.clear_selection();
+                    self.session.clear_selection();
                 }
             }
-            self.core.sync_snapshot(&mut self.snapshot);
+            self.session.sync_snapshot(&mut self.snapshot);
             cx.notify();
         }
     }
@@ -668,7 +624,7 @@ impl TerminalView {
             cx.notify();
         }
 
-        if !event.modifiers.shift && self.core.mouse_tracking_enabled() {
+        if !event.modifiers.shift && self.session.mouse_tracking_enabled() {
             let ox: f32 = self.last_bounds.origin.x.into();
             let oy: f32 = self.last_bounds.origin.y.into();
             let px_x: f32 = event.position.x.into();
@@ -679,7 +635,7 @@ impl TerminalView {
                 Some(MouseButton::Right) => Some(MouseButtonKind::Right),
                 _ => None,
             };
-            self.core.send_mouse(
+            self.session.send_mouse(
                 MouseInput {
                     action: MouseActionKind::Motion,
                     button: btn,
@@ -696,8 +652,8 @@ impl TerminalView {
         if let Some((ac, ar)) = self.drag_anchor
             && self.mouse_down_button == Some(MouseButton::Left)
         {
-            self.core.select_cells(ac, ar, col, row);
-            self.core.sync_snapshot(&mut self.snapshot);
+            self.session.select_cells(ac, ar, col, row);
+            self.session.sync_snapshot(&mut self.snapshot);
             cx.notify();
         }
     }
@@ -714,7 +670,7 @@ impl TerminalView {
             alt: event.modifiers.alt,
             super_key: event.modifiers.platform,
         };
-        if !event.modifiers.shift && self.core.mouse_tracking_enabled() {
+        if !event.modifiers.shift && self.session.mouse_tracking_enabled() {
             let btn = match event.button {
                 MouseButton::Left => Some(MouseButtonKind::Left),
                 MouseButton::Middle => Some(MouseButtonKind::Middle),
@@ -726,7 +682,7 @@ impl TerminalView {
                 let oy: f32 = self.last_bounds.origin.y.into();
                 let px_x: f32 = event.position.x.into();
                 let px_y: f32 = event.position.y.into();
-                self.core.send_mouse(
+                self.session.send_mouse(
                     MouseInput {
                         action: MouseActionKind::Release,
                         button: btn,
@@ -769,7 +725,7 @@ impl TerminalView {
             return;
         }
 
-        if !event.modifiers.shift && self.core.mouse_tracking_enabled() {
+        if !event.modifiers.shift && self.session.mouse_tracking_enabled() {
             let btn = if delta_lines < 0 {
                 MouseButtonKind::WheelUp
             } else {
@@ -785,7 +741,7 @@ impl TerminalView {
                 alt: event.modifiers.alt,
                 super_key: event.modifiers.platform,
             };
-            self.core.send_mouse(
+            self.session.send_mouse(
                 MouseInput {
                     action: MouseActionKind::Press,
                     button: Some(btn),
@@ -799,21 +755,21 @@ impl TerminalView {
             return;
         }
 
-        if self.core.is_alternate_screen() {
+        if self.session.is_alternate_screen() {
             let seq = if delta_lines < 0 {
                 b"\x1b[A"
             } else {
                 b"\x1b[B"
             };
             for _ in 0..delta_lines.unsigned_abs().min(6) {
-                self.core.write_bytes(seq);
+                self.session.write_bytes(seq);
             }
             return;
         }
 
-        self.core
+        self.session
             .scroll_viewport(ViewportScroll::Delta(delta_lines * 3));
-        self.core.sync_snapshot(&mut self.snapshot);
+        self.session.sync_snapshot(&mut self.snapshot);
         cx.notify();
     }
 }
@@ -824,7 +780,7 @@ impl Render for TerminalView {
         if focused != self.was_focused {
             self.was_focused = focused;
             self.cursor_blink_on = true;
-            self.core.send_focus(focused);
+            self.session.send_focus(focused);
         }
 
         self.metrics = measure_cell_metrics(
@@ -871,13 +827,9 @@ impl Render for TerminalView {
                                 .clamp(1.0, 200.0) as u16;
                             if (cols, rows) != view.last_grid {
                                 view.last_grid = (cols, rows);
-                                view.core.resize(
-                                    cols,
-                                    rows,
-                                    view.metrics.cell_width.round() as u32,
-                                    view.metrics.cell_height.round() as u32,
-                                );
-                                view.core.sync_snapshot(&mut view.snapshot);
+                                let size = view.metrics.terminal_size(cols, rows);
+                                view.session.resize(size);
+                                view.session.sync_snapshot(&mut view.snapshot);
                             }
                         });
                         bounds
@@ -886,7 +838,7 @@ impl Render for TerminalView {
                         let entity = cx.entity().clone();
                         move |bounds, _prepaint, window, cx| {
                             entity.update(cx, |view, cx| {
-                                let scrollbar = view.core.scrollbar();
+                                let scrollbar = view.session.scrollbar();
                                 let bell_flash_alpha = view
                                     .bell_flash_until
                                     .map(|until| {

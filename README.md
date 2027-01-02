@@ -11,12 +11,17 @@ and `bd-pty`.
 
 ```rust
 use bd_terminal_view::{TerminalConfig, TerminalView};
-use gpui::{AppContext, Focusable};
+use bd_gui::ui::Focusable;
 
 // Inside a GPUI window callback:
-let terminal = TerminalView::spawn_entity(TerminalConfig::default(), cx)?;
+let terminal = TerminalView::spawn(TerminalConfig::default(), cx)?;
 terminal.read(cx).focus_handle(cx).focus(window, cx);
 ```
+
+`TerminalView` emits `TerminalEvent` for title, directory, bell, exit, link and
+search changes. Dropping it ends the shell's process group. `apply_config`
+updates appearance, bell and scrollback settings on a running view.
+`TerminalSession` is the same terminal without a window.
 
 See [examples/embed.rs](examples/embed.rs) for a complete standalone host.
 

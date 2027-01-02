@@ -19,6 +19,7 @@ use bd_gui::ui::{
 use ghostty_vt_ffi::{CursorShape, RenderSnapshot, Rgb, ScrollbarInfo, ViewportHighlight};
 
 use crate::palette::TerminalPalette;
+use crate::session::TerminalSize;
 
 /// Measured monospace cell geometry in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +38,18 @@ impl Default for CellMetrics {
             cell_width: 8.2,
             cell_height: 17.0,
             font_size: 13.5,
+        }
+    }
+}
+
+impl CellMetrics {
+    /// A grid of these cells, rounded to whole pixels.
+    pub fn terminal_size(&self, cols: u16, rows: u16) -> TerminalSize {
+        TerminalSize {
+            cols,
+            rows,
+            cell_width: self.cell_width.round() as u32,
+            cell_height: self.cell_height.round() as u32,
         }
     }
 }

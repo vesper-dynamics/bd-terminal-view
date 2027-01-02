@@ -29,7 +29,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let terminal = match TerminalView::spawn_entity(TerminalConfig::default(), cx) {
+                let terminal = match TerminalView::spawn(TerminalConfig::default(), cx) {
                     Ok(entity) => entity,
                     Err(err) => {
                         eprintln!("failed to spawn terminal view: {err}");

@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bd_pty::ShellProfile;
-use bd_terminal_view::{
-    DirtyKind, KeyCode, KeyInput, Modifiers, RenderSnapshot, Rgb, TerminalConfig, TerminalCore,
-    ViewportScroll, VtTerminal, runtime_version,
+use bd_terminal_view::{TerminalConfig, TerminalSession, TerminalSize};
+use ghostty_vt_ffi::{
+    DirtyKind, KeyCode, KeyInput, Modifiers, RenderSnapshot, Rgb, ViewportScroll, VtTerminal,
+    runtime_version,
 };
 
 #[test]
@@ -225,23 +226,25 @@ fn real_pty_session_round_trip() {
     };
     let woke = Arc::new(AtomicBool::new(false));
     let woke_cb = Arc::clone(&woke);
-    let mut core = TerminalCore::spawn(
+    let mut session = TerminalSession::spawn(
         &cfg,
-        80,
-        24,
-        8,
-        16,
+        TerminalSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        },
         Arc::new(move || {
             woke_cb.store(true, Ordering::Release);
         }),
     )
-    .expect("spawn core");
+    .expect("spawn session");
 
     let mut snap = RenderSnapshot::default();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut ready = false;
     while Instant::now() < deadline {
-        core.sync_snapshot(&mut snap);
+        session.sync_snapshot(&mut snap);
         if snap
             .lines
             .iter()
@@ -254,11 +257,11 @@ fn real_pty_session_round_trip() {
     }
     assert!(ready, "timed out waiting for PTY_READY");
 
-    core.write_bytes(b"hello_ember\n");
+    session.write_bytes(b"hello_ember\n");
     let mut echoed = false;
     let deadline2 = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline2 {
-        core.sync_snapshot(&mut snap);
+        session.sync_snapshot(&mut snap);
         if snap
             .lines
             .iter()
@@ -274,7 +277,7 @@ fn real_pty_session_round_trip() {
     let deadline3 = Instant::now() + Duration::from_secs(5);
     let mut exited = false;
     while Instant::now() < deadline3 {
-        if let Some(st) = core.poll_meta().exit_status {
+        if let Some(st) = session.poll_state().exit_status {
             assert_eq!(st.code, Some(0));
             exited = true;
             break;
