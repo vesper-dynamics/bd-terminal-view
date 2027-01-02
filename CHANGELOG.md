@@ -1,5 +1,9 @@
 # Changes
 
+## 0.3.0 · Unreleased
+
+Requires bd-theme 0.6 and bd-gui 0.8, whose types appear in this API. Nothing else changed.
+
 ## 0.2.0 · Unreleased
 
 One import path, one way to open a terminal and errors that keep their cause. Rendering and input are unchanged. There are no compatibility aliases.

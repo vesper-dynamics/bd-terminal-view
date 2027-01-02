@@ -3,7 +3,7 @@ members = [".", "ghostty-vt-ffi"]
 
 [package]
 name = "bd-terminal-view"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Reusable GPU-rendered GPUI terminal view backed by libghostty-vt and bd-pty"
@@ -11,9 +11,9 @@ repository = "https://github.com/vesper-dynamics/bd-terminal-view"
 publish = false
 
 [dependencies]
-bd-gui = { path = "../bd-gui", version = "^0.7.0" }
+bd-gui = { path = "../bd-gui", version = "^0.8.0" }
 bd-pty = { path = "../bd-pty", version = "^0.6.0" }
-bd-theme = { path = "../bd-theme", version = "^0.5.0" }
+bd-theme = { path = "../bd-theme", version = "^0.6.0" }
 ghostty-vt-ffi = { path = "ghostty-vt-ffi", version = "^0.1.0" }
 
 [lints.rust]
