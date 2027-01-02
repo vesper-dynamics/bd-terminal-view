@@ -11,7 +11,7 @@ repository = "https://github.com/vesper-dynamics/bd-terminal-view"
 publish = false
 
 [dependencies]
-bd-gui = { path = "../bd-gui", version = "^0.5.0" }
+bd-gui = { path = "../bd-gui", version = "^0.6.0" }
 bd-pty = { path = "../bd-pty", version = "^0.5.0" }
 bd-theme = { path = "../bd-theme", version = "^0.5.0" }
 ghostty-vt-ffi = { path = "ghostty-vt-ffi", version = "^0.1.0" }
